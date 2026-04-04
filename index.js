@@ -1,3 +1,4 @@
+
 require('dotenv').config();
 
 const {
@@ -23,13 +24,11 @@ const path = require('path');
 // ========================================
 // Config
 // ========================================
-// Never hardcode secrets in source code.
 const TOKEN = process.env.DISCORD_BOT_TOKEN;
 const CLIENT_ID = process.env.DISCORD_CLIENT_ID;
 const GUILD_ID = process.env.DISCORD_GUILD_ID;
-const ADMIN_ROLE_ID = process.env.ADMIN_ROLE_ID || '0'; // set '0' to disable role check
+const ADMIN_ROLE_ID = process.env.ADMIN_ROLE_ID || '0';
 
-// Channel IDs
 const REQUEST_CHANNEL_ID = process.env.REQUEST_CHANNEL_ID;
 const REVIEW_CHANNEL_ID = process.env.REVIEW_CHANNEL_ID;
 
@@ -87,6 +86,34 @@ function saveBoard(board) {
   saveJson(BOARD_FILE, board);
 }
 
+function normalizeBoardConfig(board) {
+  const normalized = {};
+  for (const [guildId, value] of Object.entries(board || {})) {
+    if (Array.isArray(value)) {
+      normalized[guildId] = value.filter((entry) => entry?.channelId && entry?.messageId);
+    } else if (value?.channelId && value?.messageId) {
+      normalized[guildId] = [value];
+    } else {
+      normalized[guildId] = [];
+    }
+  }
+  return normalized;
+}
+
+function getBoardsForGuild(board, guildId) {
+  const normalized = normalizeBoardConfig(board);
+  return Array.isArray(normalized[guildId]) ? normalized[guildId] : [];
+}
+
+function upsertBoardEntry(board, guildId, entry) {
+  const normalized = normalizeBoardConfig(board);
+  const rows = Array.isArray(normalized[guildId]) ? normalized[guildId] : [];
+  const exists = rows.some((row) => row.channelId === entry.channelId && row.messageId === entry.messageId);
+  if (!exists) rows.push(entry);
+  normalized[guildId] = rows;
+  return normalized;
+}
+
 function nextRequestId(requests) {
   if (requests.length === 0) return 1;
   return Math.max(...requests.map((r) => Number(r.id) || 0)) + 1;
@@ -132,14 +159,17 @@ function formatStatus(status) {
   return map[status] || status;
 }
 
+function formatRequestMode(request) {
+  return request.anonymous ? '匿名 / Anonymous' : 'リクエスト / Request';
+}
+
 function createPublicPanelEmbed() {
   return new EmbedBuilder()
-    .setTitle('リクエスト受付 / Request Form')
+    .setTitle('依頼受付 / Request Form')
     .setDescription(
-      '下のボタンから、匿名または名前ありで依頼できます。\nYou can submit your request anonymously or with your name using the buttons below.\n\n' +
-      '「匿名でSkeb風リクエスト / Anonymous Request」を押すと匿名で送信されます。\nClick “匿名でSkeb風リクエスト / Anonymous Request” to submit anonymously.\n\n' +
-      '「リクエスト / Request」を押すと名前ありで送信されます。\nClick “リクエスト / Request” to submit with your name.\n\n' +
-      '依頼内容と公開OK / NGを入力してください。\nPlease enter the request details and select Public: OK / Not OK.\n\n' +
+      '下のボタンから依頼できます。\nYou can submit a request using the buttons below.\n\n' +
+      '**匿名でSkeb風リクエスト / Anonymous Request**\n匿名で依頼します。\nSubmit anonymously.\n\n' +
+      '**リクエスト / Request**\n名前ありで依頼します。\nSubmit with your name shown to the administrator.\n\n' +
       '管理者が確認後、料金と支払い方法を案内します。\nAn administrator will review your request and provide pricing and payment instructions.'
     );
 }
@@ -150,17 +180,32 @@ function createAdminEmbed(request) {
   if (request.status === 'closed') title += ' [完了]';
   if (request.status === 'declined') title += ' [辞退]';
 
+  const requesterLabel = request.anonymous
+    ? `匿名 / Anonymous\nID: ${request.userId}`
+    : `${request.userTag}\nID: ${request.userId}`;
+
   const embed = new EmbedBuilder()
     .setTitle(title)
     .setDescription(request.content)
     .addFields(
+      { name: '依頼方式', value: formatRequestMode(request), inline: true },
       { name: 'キャラ名', value: request.characterName || '未記入', inline: true },
       { name: '公開', value: request.publicOk ? 'OK' : 'NG', inline: true },
       { name: '状態', value: formatStatus(request.status), inline: true },
-      { name: '送信方法', value: request.anonymous ? '匿名 / Anonymous' : 'リクエスト / Request', inline: true },
-      { name: '依頼者', value: `${request.userTag}\nID: ${request.userId}`, inline: false }
+      { name: '依頼者', value: requesterLabel, inline: false }
     )
     .setFooter({ text: `作成: ${request.createdAt} | 更新: ${request.updatedAt}` });
+
+  if (!request.anonymous) {
+    embed.addFields({
+      name: 'サーバーニックネーム',
+      value: request.requesterNickname || request.userTag || '不明',
+      inline: false,
+    });
+    if (request.requesterAvatarUrl) {
+      embed.setThumbnail(request.requesterAvatarUrl);
+    }
+  }
 
   if (request.priceText) embed.addFields({ name: '料金', value: request.priceText, inline: true });
   if (request.paymentText) embed.addFields({ name: '支払い案内', value: request.paymentText, inline: false });
@@ -242,39 +287,23 @@ function createAdminActionComponents(requestId) {
   ];
 }
 
-function getRequesterNickname(request) {
-  return request.requesterNickname || request.requesterDisplayName || request.userTag || '不明';
-}
+function createIdentityEmbed(request) {
+  if (request.anonymous) return null;
 
-function getRequesterAvatarUrl(request) {
-  return request.requesterAvatarUrl || null;
-}
-
-function createRequesterDmEmbed(request, title, description, extraFields = []) {
   const embed = new EmbedBuilder()
-    .setTitle(title)
-    .setDescription(description)
+    .setTitle('依頼者情報 / Requester Info')
     .addFields(
-      { name: '受付番号 / Request ID', value: `#${request.id}`, inline: true },
-      { name: '送信方法 / Submission type', value: request.anonymous ? '匿名 / Anonymous' : 'リクエスト / Request', inline: true },
-      { name: 'サーバーニックネーム / Server nickname', value: getRequesterNickname(request), inline: true },
-      { name: 'アカウント / Account', value: request.userTag || '不明', inline: false },
-      ...extraFields
-    )
-    .setFooter({ text: `Request #${request.id}` });
+      { name: 'ユーザー', value: request.userTag || '不明', inline: true },
+      { name: 'サーバーニックネーム', value: request.requesterNickname || request.userTag || '不明', inline: true }
+    );
 
-  const avatarUrl = getRequesterAvatarUrl(request);
-  if (avatarUrl) embed.setThumbnail(avatarUrl);
+  if (request.requesterAvatarUrl) embed.setThumbnail(request.requesterAvatarUrl);
   return embed;
 }
 
 async function safeDM(user, payload) {
   try {
-    if (typeof payload === 'string') {
-      await user.send(payload);
-    } else {
-      await user.send(payload);
-    }
+    await user.send(payload);
     return true;
   } catch (error) {
     console.error('DM send error:', error);
@@ -282,22 +311,49 @@ async function safeDM(user, payload) {
   }
 }
 
-async function updateQueueBoardMessage(client, guildId) {
-  const board = loadBoard();
-  const current = board[guildId];
-  if (!current?.channelId || !current?.messageId) return;
+function createRequesterDmPayload(request, bodyText) {
+  const embeds = [];
+  const identityEmbed = createIdentityEmbed(request);
+  if (identityEmbed) embeds.push(identityEmbed);
 
-  try {
-    const channel = await client.channels.fetch(current.channelId);
-    if (!channel) return;
-    const message = await channel.messages.fetch(current.messageId);
-    const requests = ensureQueueOrders(loadRequests());
-    normalizeQueueOrders(requests);
-    saveRequests(requests);
-    await message.edit({ content: formatQueueBoard(requests) });
-  } catch (error) {
-    console.error('Queue board update error:', error);
+  embeds.push(
+    new EmbedBuilder()
+      .setTitle(`依頼 - Request #${request.id}`)
+      .setDescription(bodyText)
+      .addFields(
+        { name: '依頼方式', value: formatRequestMode(request), inline: true },
+        { name: '状態', value: formatStatus(request.status), inline: true }
+      )
+  );
+
+  return { embeds };
+}
+
+async function updateQueueBoardMessage(client, guildId) {
+  const board = normalizeBoardConfig(loadBoard());
+  const currentBoards = getBoardsForGuild(board, guildId);
+  if (currentBoards.length === 0) return;
+
+  const requests = ensureQueueOrders(loadRequests());
+  normalizeQueueOrders(requests);
+  saveRequests(requests);
+
+  const validBoards = [];
+
+  for (const entry of currentBoards) {
+    try {
+      const channel = await client.channels.fetch(entry.channelId);
+      if (!channel) continue;
+      const message = await channel.messages.fetch(entry.messageId);
+      await message.edit({ content: formatQueueBoard(requests) });
+      validBoards.push(entry);
+    } catch (error) {
+      console.error(`Queue board update error: guild=${guildId} channel=${entry.channelId} message=${entry.messageId}`, error);
+    }
   }
+
+  board[guildId] = validBoards;
+  saveBoard(board);
 }
 
 async function refreshAdminMessage(client, requestId) {
@@ -309,8 +365,12 @@ async function refreshAdminMessage(client, requestId) {
     const channel = await client.channels.fetch(REVIEW_CHANNEL_ID);
     if (!channel) return;
     const message = await channel.messages.fetch(request.adminMessageId);
+    const embeds = [createAdminEmbed(request)];
+    const identityEmbed = createIdentityEmbed(request);
+    if (identityEmbed) embeds.push(identityEmbed);
+
     await message.edit({
-      embeds: [createAdminEmbed(request)],
+      embeds,
       components: createAdminActionComponents(requestId),
     });
   } catch (error) {
@@ -323,7 +383,9 @@ async function silentAcknowledge(interaction) {
     if (!interaction.deferred && !interaction.replied) {
       await interaction.deferReply({ ephemeral: true });
     }
-    await interaction.deleteReply();
+    if (interaction.deferred || interaction.replied) {
+      await interaction.deleteReply().catch(() => null);
+    }
   } catch (error) {
     console.error('silentAcknowledge error:', error);
   }
@@ -335,19 +397,16 @@ async function respondEphemeral(interaction, options) {
     payload.ephemeral = true;
   }
 
-  try {
-    if (interaction.deferred) {
-      const { ephemeral, ...editPayload } = payload;
-      return await interaction.editReply(editPayload);
-    }
-    if (interaction.replied) {
-      return await interaction.followUp(payload);
-    }
-    return await respondEphemeral(interaction, payload);
-  } catch (error) {
-    console.error('respondEphemeral error:', error);
-    throw error;
+  if (interaction.deferred) {
+    const { ephemeral, ...editPayload } = payload;
+    return interaction.editReply(editPayload);
   }
+
+  if (interaction.replied) {
+    return interaction.followUp(payload);
+  }
+
+  return interaction.reply(payload);
 }
 
 function validateStartupConfig() {
@@ -357,6 +416,31 @@ function validateStartupConfig() {
   if (!isConfiguredChannelId(GUILD_ID)) problems.push('DISCORD_GUILD_ID is invalid or not set.');
   if (!isConfiguredChannelId(REVIEW_CHANNEL_ID)) problems.push('REVIEW_CHANNEL_ID is invalid or not set.');
   return problems;
+}
+
+function buildCommands() {
+  return [
+    new SlashCommandBuilder().setName('panel').setDescription('依頼受付パネルを設置 / Create request panel'),
+    new SlashCommandBuilder().setName('status').setDescription('依頼の状態を確認 / Check request status').addIntegerOption(opt =>
+      opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)
+    ),
+    new SlashCommandBuilder().setName('list_pending').setDescription('確認対象の依頼一覧を表示 / Show active requests'),
+    new SlashCommandBuilder().setName('dm_user').setDescription('依頼者へ個別DMを送る / Send DM to requester')
+      .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true))
+      .addStringOption(opt => opt.setName('message').setDescription('送る内容 / Message').setRequired(true)),
+    new SlashCommandBuilder().setName('rebuild').setDescription('依頼の管理メッセージを再作成 / Rebuild admin message')
+      .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)),
+    new SlashCommandBuilder().setName('setboard').setDescription('現在のチャンネルに依頼順一覧を設置 / Create queue board in this channel'),
+    new SlashCommandBuilder().setName('queue_panel').setDescription('依頼順管理パネルを設置 / Create queue control panel'),
+    new SlashCommandBuilder().setName('sync_commands').setDescription('スラッシュコマンドを再同期 / Resync slash commands'),
+  ].map(c => c.toJSON());
+}
+
+async function syncCommands() {
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+  const commands = buildCommands();
+  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+  return commands.length;
 }
 
 // ========================================
@@ -377,26 +461,9 @@ client.once(Events.ClientReady, async () => {
     return;
   }
 
-  const commands = [
-    new SlashCommandBuilder().setName('panel').setDescription('匿名依頼受付パネルを設置 / Create request panel'),
-    new SlashCommandBuilder().setName('status').setDescription('依頼の状態を確認 / Check request status').addIntegerOption(opt =>
-      opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)
-    ),
-    new SlashCommandBuilder().setName('list_pending').setDescription('確認対象の依頼一覧を表示 / Show active requests'),
-    new SlashCommandBuilder().setName('dm_user').setDescription('依頼者へ個別DMを送る / Send DM to requester')
-      .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true))
-      .addStringOption(opt => opt.setName('message').setDescription('送る内容 / Message').setRequired(true)),
-    new SlashCommandBuilder().setName('rebuild').setDescription('依頼の管理メッセージを再作成 / Rebuild admin message')
-      .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)),
-    new SlashCommandBuilder().setName('setboard').setDescription('依頼順一覧を設置 / Create queue board'),
-    new SlashCommandBuilder().setName('queue_panel').setDescription('依頼順管理パネルを設置 / Create queue control panel'),
-    new SlashCommandBuilder().setName('sync_commands').setDescription('スラッシュコマンドを再同期 / Resync slash commands'),
-  ].map(c => c.toJSON());
-
   try {
-    const rest = new REST({ version: '10' }).setToken(TOKEN);
-    await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-    console.log(`Slash commands synced: ${commands.length}`);
+    const count = await syncCommands();
+    console.log(`Slash commands synced: ${count}`);
   } catch (error) {
     console.error('Command registration error:', error);
   }
@@ -409,11 +476,11 @@ client.on('interactionCreate', async (interaction) => {
 
       if (interaction.commandName === 'panel') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
-        if (REQUEST_CHANNEL_ID !== 'ここに依頼受付チャンネルID' && interaction.channelId !== REQUEST_CHANNEL_ID) {
-          await respondEphemeral(interaction, { content: 'このコマンドは依頼受付チャンネルで使ってください。\nPlease use this command in the request channel.', ephemeral: true });
+        if (REQUEST_CHANNEL_ID && interaction.channelId !== REQUEST_CHANNEL_ID) {
+          await respondEphemeral(interaction, { content: 'このコマンドは依頼受付チャンネルで使ってください。\nPlease use this command in the request channel.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
@@ -421,7 +488,7 @@ client.on('interactionCreate', async (interaction) => {
           embeds: [createPublicPanelEmbed()],
           components: createRequestPanelComponents(),
         });
-        await respondEphemeral(interaction, { content: `パネルを作成しました。メッセージID: ${msg.id}\nPanel created. Message ID: ${msg.id}`, ephemeral: true });
+        await respondEphemeral(interaction, { content: `パネルを作成しました。メッセージID: ${msg.id}\nPanel created. Message ID: ${msg.id}` });
         return;
       }
 
@@ -431,62 +498,65 @@ client.on('interactionCreate', async (interaction) => {
         const requests = loadRequests();
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: 'その依頼は見つかりません。\nThat request could not be found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: 'その依頼は見つかりません。\nThat request could not be found.' });
           return;
         }
         if (request.userId !== interaction.user.id && !isAdmin(member)) {
-          await respondEphemeral(interaction, { content: 'その依頼を見る権限がありません。\nYou do not have permission to view that request.', ephemeral: true });
+          await respondEphemeral(interaction, { content: 'その依頼を見る権限がありません。\nYou do not have permission to view that request.' });
           return;
         }
-        await respondEphemeral(interaction, { embeds: [createAdminEmbed(request)], ephemeral: true });
+        const embeds = [createAdminEmbed(request)];
+        const identityEmbed = createIdentityEmbed(request);
+        if (identityEmbed && isAdmin(member)) embeds.push(identityEmbed);
+        await respondEphemeral(interaction, { embeds });
         return;
       }
 
       if (interaction.commandName === 'list_pending') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const rows = buildQueueOrders(ensureQueueOrders(loadRequests())).slice(0, 20);
         if (rows.length === 0) {
-          await respondEphemeral(interaction, { content: '現在、確認対象の依頼はありません。\nThere are no active requests right now.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '現在、確認対象の依頼はありません。\nThere are no active requests right now.' });
           return;
         }
         const lines = rows.map((r, i) => `${i + 1}. #${r.id} | ${formatStatus(r.status)} | ${r.userTag} | ${r.createdAt}`);
-        await respondEphemeral(interaction, { content: '```\n' + lines.join('\n') + '\n```', ephemeral: true });
+        await respondEphemeral(interaction, { content: '```\n' + lines.join('\n') + '\n```' });
         return;
       }
 
       if (interaction.commandName === 'dm_user') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
         const requestId = interaction.options.getInteger('request_id', true);
-        const message = interaction.options.getString('message', true);
+        const messageText = interaction.options.getString('message', true);
         const requests = loadRequests();
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.' });
           return;
         }
         const user = await client.users.fetch(request.userId);
-        const sent = await safeDM(user, {
-          content: `依頼 - Request #${requestId}`,
-          embeds: [createRequesterDmEmbed(request, '管理者からのメッセージ / Message from Admin', message)],
-        });
-        await respondEphemeral(interaction, { content: sent ? '依頼者へDMを送りました。\nDM sent to the requester.' : 'DM送信に失敗しました。\nFailed to send DM.', ephemeral: true });
+        const sent = await safeDM(
+          user,
+          createRequesterDmPayload(request, `管理者からのお知らせ / Message from admin\n\n${messageText}`)
+        );
+        await respondEphemeral(interaction, { content: sent ? '依頼者へDMを送りました。\nDM sent to the requester.' : 'DM送信に失敗しました。\nFailed to send DM.' });
         return;
       }
 
       if (interaction.commandName === 'rebuild') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         if (!isConfiguredChannelId(REVIEW_CHANNEL_ID)) {
-          await respondEphemeral(interaction, { content: 'REVIEW_CHANNEL_ID が未設定です。\nREVIEW_CHANNEL_ID is not configured.', ephemeral: true });
+          await respondEphemeral(interaction, { content: 'REVIEW_CHANNEL_ID が未設定です。\nREVIEW_CHANNEL_ID is not configured.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
@@ -494,88 +564,79 @@ client.on('interactionCreate', async (interaction) => {
         const requests = loadRequests();
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.' });
           return;
         }
         const reviewChannel = await client.channels.fetch(REVIEW_CHANNEL_ID);
+        const embeds = [createAdminEmbed(request)];
+        const identityEmbed = createIdentityEmbed(request);
+        if (identityEmbed) embeds.push(identityEmbed);
+
         const msg = await reviewChannel.send({
-          embeds: [createAdminEmbed(request)],
+          embeds,
           components: createAdminActionComponents(requestId),
         });
         request.adminMessageId = msg.id;
         request.updatedAt = nowText();
         saveRequests(requests);
-        await respondEphemeral(interaction, { content: `管理メッセージを再作成しました。message_id=${msg.id}\nAdmin message rebuilt. message_id=${msg.id}`, ephemeral: true });
+        await respondEphemeral(interaction, { content: `管理メッセージを再作成しました。message_id=${msg.id}\nAdmin message rebuilt. message_id=${msg.id}` });
         return;
       }
 
       if (interaction.commandName === 'setboard') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
         const requests = ensureQueueOrders(loadRequests());
         normalizeQueueOrders(requests);
         saveRequests(requests);
+
         const message = await interaction.channel.send({ content: formatQueueBoard(requests) });
-        const board = loadBoard();
-        board[interaction.guildId] = {
+        const board = upsertBoardEntry(loadBoard(), interaction.guildId, {
           channelId: interaction.channelId,
           messageId: message.id,
-        };
+        });
         saveBoard(board);
-        await respondEphemeral(interaction, { content: '依頼順一覧を設置しました。\nQueue board created.', ephemeral: true });
+
+        const totalBoards = getBoardsForGuild(board, interaction.guildId).length;
+        await respondEphemeral(interaction, {
+          content: `依頼順一覧を設置しました。\nQueue board created.\n\n登録済みボード数 / Registered boards: ${totalBoards}`,
+        });
         return;
       }
 
       if (interaction.commandName === 'queue_panel') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
         await interaction.channel.send({
-          content: '【依頼順管理パネル / Queue Control Panel】',
+          content: '【依頼順管理パネル / Queue Control Panel】\nこのパネルは管理チャンネルに常設してください。\nPlace this panel permanently in the admin channel.',
           components: createQueuePanelComponents(),
         });
-        await respondEphemeral(interaction, { content: '依頼順管理パネルを設置しました。\nQueue control panel created.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '依頼順管理パネルを設置しました。\nQueue control panel created.' });
         return;
       }
 
       if (interaction.commandName === 'sync_commands') {
         if (!isAdmin(member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         await interaction.deferReply({ ephemeral: true });
-        const commands = [
-          new SlashCommandBuilder().setName('panel').setDescription('匿名依頼受付パネルを設置 / Create request panel'),
-          new SlashCommandBuilder().setName('status').setDescription('依頼の状態を確認 / Check request status').addIntegerOption(opt =>
-            opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)
-          ),
-          new SlashCommandBuilder().setName('list_pending').setDescription('確認対象の依頼一覧を表示 / Show active requests'),
-          new SlashCommandBuilder().setName('dm_user').setDescription('依頼者へ個別DMを送る / Send DM to requester')
-            .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true))
-            .addStringOption(opt => opt.setName('message').setDescription('送る内容 / Message').setRequired(true)),
-          new SlashCommandBuilder().setName('rebuild').setDescription('依頼の管理メッセージを再作成 / Rebuild admin message')
-            .addIntegerOption(opt => opt.setName('request_id').setDescription('依頼番号 / Request ID').setRequired(true)),
-          new SlashCommandBuilder().setName('setboard').setDescription('依頼順一覧を設置 / Create queue board'),
-          new SlashCommandBuilder().setName('queue_panel').setDescription('依頼順管理パネルを設置 / Create queue control panel'),
-          new SlashCommandBuilder().setName('sync_commands').setDescription('スラッシュコマンドを再同期 / Resync slash commands'),
-        ].map(c => c.toJSON());
-
-        const rest = new REST({ version: '10' }).setToken(TOKEN);
-        await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-        await respondEphemeral(interaction, { content: 'スラッシュコマンドを再同期しました。\nSlash commands have been resynced.', ephemeral: true });
+        const count = await syncCommands();
+        await respondEphemeral(interaction, { content: `スラッシュコマンドを再同期しました。(${count})\nSlash commands have been resynced. (${count})` });
         return;
       }
     }
 
-    if (interaction.isButton() && ['request_open_button_anonymous', 'request_open_button_named'].includes(interaction.customId)) {
+    if (interaction.isButton() && (interaction.customId === 'request_open_button_anonymous' || interaction.customId === 'request_open_button_named')) {
       const isAnonymous = interaction.customId === 'request_open_button_anonymous';
       const modal = new ModalBuilder()
-        .setCustomId(`request_modal_submit_${isAnonymous ? 'anonymous' : 'named'}`)
+        .setCustomId(isAnonymous ? 'request_modal_submit_anonymous' : 'request_modal_submit_named')
         .setTitle(isAnonymous ? '匿名リクエスト / Anonymous Request' : 'リクエスト / Request');
 
       const contentInput = new TextInputBuilder()
@@ -621,7 +682,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (interaction.customId === 'queue_add') {
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const modal = new ModalBuilder().setCustomId('queue_add_modal').setTitle('依頼順へ追加 / Add to queue');
@@ -638,7 +699,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (interaction.customId === 'queue_edit') {
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const modal = new ModalBuilder().setCustomId('queue_edit_modal').setTitle('依頼順を並び替え / Reorder queue');
@@ -664,7 +725,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (interaction.customId === 'queue_done') {
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const modal = new ModalBuilder().setCustomId('queue_done_modal').setTitle('依頼を完了扱いにする / Mark request complete');
@@ -682,7 +743,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (interaction.isButton() && interaction.customId.startsWith('admin_')) {
       if (!isAdmin(interaction.member)) {
-        await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.' });
         return;
       }
 
@@ -692,7 +753,7 @@ client.on('interactionCreate', async (interaction) => {
       const request = requests.find((r) => r.id === requestId);
 
       if (!request) {
-        await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.' });
         return;
       }
 
@@ -728,6 +789,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (action === 'paid') {
         await interaction.deferReply({ ephemeral: true });
+
         if (request.status === 'paid') {
           request.status = request.priceText ? 'priced' : 'pending';
           request.paidCheckedBy = null;
@@ -737,19 +799,19 @@ client.on('interactionCreate', async (interaction) => {
           request.paidCheckedBy = interaction.user.id;
           request.paidCheckedAt = nowText();
           const user = await client.users.fetch(request.userId);
-          await safeDM(user, {
-            embeds: [createRequesterDmEmbed(
+          await safeDM(
+            user,
+            createRequesterDmPayload(
               request,
-              'お支払い確認 / Payment Confirmed',
               'ありがとう！ お支払いを確認できました。これで受付完了です。依頼開始するとスケッチが公開されますので、それまでお待ちください。\n\nThank you! Payment confirmed. The sketch will be posted when work begins—please wait.'
-            )],
-          });
+            )
+          );
         }
         request.updatedAt = nowText();
         saveRequests(requests);
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
-        await respondEphemeral(interaction, { content: `状態を ${formatStatus(request.status)} に更新しました。\nStatus updated to ${formatStatus(request.status)}.`, ephemeral: true });
+        await respondEphemeral(interaction, { content: `状態を ${formatStatus(request.status)} に更新しました。\nStatus updated to ${formatStatus(request.status)}.` });
         return;
       }
 
@@ -773,16 +835,16 @@ client.on('interactionCreate', async (interaction) => {
         request.updatedAt = nowText();
         saveRequests(requests);
         const user = await client.users.fetch(request.userId);
-        await safeDM(user, {
-          embeds: [createRequesterDmEmbed(
+        await safeDM(
+          user,
+          createRequesterDmPayload(
             request,
-            '今回はお受けできませんでした / Unable to Accept This Time',
             `依頼 #${requestId} は今回はお受けできませんでした。\n\nWe are unable to accept Request #${requestId} at this time.`
-          )],
-        });
+          )
+        );
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
-        await respondEphemeral(interaction, { content: '辞退に更新しました。\nMarked as declined.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '辞退に更新しました。\nMarked as declined.' });
         return;
       }
 
@@ -793,7 +855,7 @@ client.on('interactionCreate', async (interaction) => {
         saveRequests(requests);
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
-        await respondEphemeral(interaction, { content: '完了に更新しました。\nMarked as completed.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '完了に更新しました。\nMarked as completed.' });
         return;
       }
     }
@@ -801,35 +863,38 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.isModalSubmit()) {
       if (interaction.customId === 'request_modal_submit_anonymous' || interaction.customId === 'request_modal_submit_named') {
         await interaction.deferReply({ ephemeral: true });
-        const isAnonymous = interaction.customId === 'request_modal_submit_anonymous';
+
         const content = interaction.fields.getTextInputValue('request_content').trim();
         const publicValue = interaction.fields.getTextInputValue('request_public').trim().toUpperCase();
         const characterName = interaction.fields.getTextInputValue('request_character').trim();
+        const anonymous = interaction.customId === 'request_modal_submit_anonymous';
+
         if (!['OK', 'NG'].includes(publicValue)) {
-          await respondEphemeral(interaction, { content: '公開欄は OK または NG で入力してください。\nPlease enter OK or NG in the public field.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '公開欄は OK または NG で入力してください。\nPlease enter OK or NG in the public field.' });
           return;
         }
 
         if (!isConfiguredChannelId(REVIEW_CHANNEL_ID)) {
-          await respondEphemeral(interaction, { content: 'レビュー用チャンネルIDが未設定です。管理者に連絡してください。\nThe review channel ID is not configured. Please contact an administrator.', ephemeral: true });
+          await respondEphemeral(interaction, { content: 'レビュー用チャンネルIDが未設定です。管理者に連絡してください。\nThe review channel ID is not configured. Please contact an administrator.' });
           return;
         }
 
         const requests = ensureQueueOrders(loadRequests());
         const id = nextRequestId(requests);
         const maxQueue = requests.reduce((max, r) => Math.max(max, getQueueOrder(r)), 0);
-        const requesterDisplayName = interaction.member?.displayName || interaction.user.globalName || interaction.user.username || interaction.user.tag;
-        const requesterNickname = interaction.member?.nickname || requesterDisplayName;
-        const requesterAvatarUrl = interaction.user.displayAvatarURL({ extension: 'png', size: 256 });
+
+        const guildMember = interaction.member;
+        const requesterNickname = anonymous
+          ? ''
+          : (guildMember?.nickname || guildMember?.displayName || interaction.user.globalName || interaction.user.username || interaction.user.tag);
+        const requesterAvatarUrl = anonymous
+          ? ''
+          : interaction.user.displayAvatarURL({ extension: 'png', size: 512 });
 
         const request = {
           id,
           userId: interaction.user.id,
           userTag: interaction.user.tag,
-          requesterDisplayName,
-          requesterNickname,
-          requesterAvatarUrl,
-          anonymous: isAnonymous,
           content,
           characterName,
           publicOk: publicValue === 'OK',
@@ -843,49 +908,55 @@ client.on('interactionCreate', async (interaction) => {
           createdAt: nowText(),
           updatedAt: nowText(),
           queueOrder: maxQueue + 1,
+          anonymous,
+          requesterNickname,
+          requesterAvatarUrl,
         };
+
         requests.push(request);
         saveRequests(requests);
 
         const reviewChannel = await client.channels.fetch(REVIEW_CHANNEL_ID);
+        const embeds = [createAdminEmbed(request)];
+        const identityEmbed = createIdentityEmbed(request);
+        if (identityEmbed) embeds.push(identityEmbed);
+
         const msg = await reviewChannel.send({
-          embeds: [createAdminEmbed(request)],
+          embeds,
           components: createAdminActionComponents(id),
         });
         request.adminMessageId = msg.id;
         request.updatedAt = nowText();
         saveRequests(requests);
 
-        if (!isAnonymous) {
-          const user = await client.users.fetch(request.userId);
-          await safeDM(user, {
-            embeds: [createRequesterDmEmbed(
-              request,
-              'リクエストを受け付けました / Request Received',
-              '通常のリクエストとして受け付けました。管理者が内容を確認して、料金と支払い方法をお送りします。\n\nYour request has been received as a standard request. An administrator will review it and send pricing and payment instructions.'
-            )],
-          });
-        }
-
         await updateQueueBoardMessage(client, interaction.guildId);
+
+        const user = await client.users.fetch(request.userId);
+        await safeDM(
+          user,
+          createRequesterDmPayload(
+            request,
+            `依頼を送信しました。受付番号は #${id} です。\n管理者が内容を確認して料金を案内します。\n\nYour request has been submitted. Your request number is #${id}.\nAn administrator will review it and send you the price.`
+          )
+        );
+
         await respondEphemeral(interaction, {
-          content: `依頼を送信しました。受付番号は #${id} です。\n送信方法: ${isAnonymous ? '匿名' : 'リクエスト'}\n管理者が内容を確認して料金を案内します。\n\nYour request has been submitted. Your request number is #${id}.\nSubmission type: ${isAnonymous ? 'Anonymous Request' : 'Request'}\nAn administrator will review it and send you the price.`,
-          ephemeral: true,
+          content: `依頼を送信しました。受付番号は #${id} です。\n管理者が内容を確認して料金を案内します。\n\nYour request has been submitted. Your request number is #${id}.\nAn administrator will review it and send you the price.`,
         });
         return;
       }
 
       if (interaction.customId.startsWith('price_modal_')) {
-        await interaction.deferReply({ ephemeral: true });
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.' });
           return;
         }
+        await interaction.deferReply({ ephemeral: true });
         const requestId = Number(interaction.customId.replace('price_modal_', ''));
         const requests = loadRequests();
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.' });
           return;
         }
 
@@ -896,55 +967,52 @@ client.on('interactionCreate', async (interaction) => {
         saveRequests(requests);
 
         const user = await client.users.fetch(request.userId);
-        const sent = await safeDM(user, {
-          embeds: [createRequesterDmEmbed(
+        const sent = await safeDM(
+          user,
+          createRequesterDmPayload(
             request,
-            '料金とお支払い案内 / Price & Payment Instructions',
-            `料金 / Price: ${request.priceText}\n\n支払い方法・案内 / Payment instructions:\n${request.paymentText}\n\nお支払い後は、管理者が確認できしだい支払い完了のご連絡をお送りします。しばらくお待ちください。\nAfter your payment, we will notify you once the administrator has confirmed it. Please allow some time for processing.`
-          )],
-        });
+            `料金 / Price: ${request.priceText}\n\n支払い方法・案内 / Payment instructions:\n${request.paymentText}\n\nお支払い後は、管理者が確認できしだい支払い完了のご連絡をお送りします。しばらくお待ちください。\n\nAfter your payment, we will notify you once the administrator has confirmed it. Please allow some time for processing.`
+          )
+        );
 
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
         await respondEphemeral(interaction, {
           content: sent ? '依頼者へ料金案内をDMしました。\nPrice information has been sent by DM.' : 'DB更新は完了しましたが、依頼者へDM送信できませんでした。\nThe database was updated, but the DM could not be sent.',
-          ephemeral: true,
         });
         return;
       }
 
       if (interaction.customId.startsWith('note_modal_')) {
-        await interaction.deferReply({ ephemeral: true });
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ操作できます。\nAdmins only.' });
           return;
         }
         const requestId = Number(interaction.customId.replace('note_modal_', ''));
         const requests = loadRequests();
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '依頼が見つかりません。\nRequest not found.' });
           return;
         }
         request.note = interaction.fields.getTextInputValue('note_text').trim();
         request.updatedAt = nowText();
         saveRequests(requests);
         await refreshAdminMessage(client, requestId);
-        await respondEphemeral(interaction, { content: '管理メモを保存しました。\nAdmin note saved.', ephemeral: true });
+        await respondEphemeral(interaction, { content: '管理メモを保存しました。\nAdmin note saved.' });
         return;
       }
 
       if (interaction.customId === 'queue_add_modal') {
-        await interaction.deferReply({ ephemeral: true });
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const requestId = Number(interaction.fields.getTextInputValue('queue_request_id').trim());
         const requests = ensureQueueOrders(loadRequests());
         const request = requests.find((r) => r.id === requestId);
         if (!request) {
-          await respondEphemeral(interaction, { content: 'その依頼番号は見つかりません。\nThat request ID could not be found.', ephemeral: true });
+          await respondEphemeral(interaction, { content: 'その依頼番号は見つかりません。\nThat request ID could not be found.' });
           return;
         }
         request.status = ['closed', 'declined'].includes(request.status) ? 'pending' : request.status;
@@ -958,9 +1026,8 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'queue_edit_modal') {
-        await interaction.deferReply({ ephemeral: true });
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const from = Number(interaction.fields.getTextInputValue('from_number').trim());
@@ -968,7 +1035,7 @@ client.on('interactionCreate', async (interaction) => {
         const requests = ensureQueueOrders(loadRequests());
         const active = buildQueueOrders(requests);
         if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < 1 || from > active.length || to > active.length) {
-          await respondEphemeral(interaction, { content: '番号が正しくありません。\nThe queue number is invalid.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '番号が正しくありません。\nThe queue number is invalid.' });
           return;
         }
         const [moved] = active.splice(from - 1, 1);
@@ -984,20 +1051,19 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       if (interaction.customId === 'queue_done_modal') {
-        await interaction.deferReply({ ephemeral: true });
         if (!isAdmin(interaction.member)) {
-          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '管理者のみ使えます。\nAdmins only.' });
           return;
         }
         const number = Number(interaction.fields.getTextInputValue('done_number').trim());
         const requests = ensureQueueOrders(loadRequests());
         const active = buildQueueOrders(requests);
         if (!Number.isInteger(number) || number < 1 || number > active.length) {
-          await respondEphemeral(interaction, { content: '番号が正しくありません。\nThe queue number is invalid.', ephemeral: true });
+          await respondEphemeral(interaction, { content: '番号が正しくありません。\nThe queue number is invalid.' });
           return;
         }
         const target = active[number - 1];
-        const request = requests.find(r => r.id === target.id);
+        const request = requests.find((r) => r.id === target.id);
         request.status = 'closed';
         request.updatedAt = nowText();
         normalizeQueueOrders(requests);
@@ -1012,7 +1078,11 @@ client.on('interactionCreate', async (interaction) => {
     console.error('interactionCreate error:', error);
     try {
       if (interaction.isRepliable()) {
-        await respondEphemeral(interaction, { content: 'エラーが発生しました。\nAn error occurred.', ephemeral: true });
+        if (interaction.deferred) {
+          await interaction.editReply({ content: 'エラーが発生しました。\nAn error occurred.' });
+        } else if (!interaction.replied) {
+          await interaction.reply({ content: 'エラーが発生しました。\nAn error occurred.', ephemeral: true });
+        }
       }
     } catch (replyError) {
       console.error('Error reply failed:', replyError);
