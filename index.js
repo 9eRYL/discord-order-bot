@@ -225,7 +225,7 @@ function createRequestPanelComponents() {
       new ButtonBuilder()
         .setCustomId('request_open_button_named')
         .setLabel('リクエスト / Request')
-        .setStyle(ButtonStyle.Secondary)
+        .setStyle(ButtonStyle.Success)
     ),
   ];
 }
@@ -242,9 +242,39 @@ function createAdminActionComponents(requestId) {
   ];
 }
 
-async function safeDM(user, content) {
+function getRequesterNickname(request) {
+  return request.requesterNickname || request.requesterDisplayName || request.userTag || '不明';
+}
+
+function getRequesterAvatarUrl(request) {
+  return request.requesterAvatarUrl || null;
+}
+
+function createRequesterDmEmbed(request, title, description, extraFields = []) {
+  const embed = new EmbedBuilder()
+    .setTitle(title)
+    .setDescription(description)
+    .addFields(
+      { name: '受付番号 / Request ID', value: `#${request.id}`, inline: true },
+      { name: '送信方法 / Submission type', value: request.anonymous ? '匿名 / Anonymous' : 'リクエスト / Request', inline: true },
+      { name: 'サーバーニックネーム / Server nickname', value: getRequesterNickname(request), inline: true },
+      { name: 'アカウント / Account', value: request.userTag || '不明', inline: false },
+      ...extraFields
+    )
+    .setFooter({ text: `Request #${request.id}` });
+
+  const avatarUrl = getRequesterAvatarUrl(request);
+  if (avatarUrl) embed.setThumbnail(avatarUrl);
+  return embed;
+}
+
+async function safeDM(user, payload) {
   try {
-    await user.send(content);
+    if (typeof payload === 'string') {
+      await user.send(payload);
+    } else {
+      await user.send(payload);
+    }
     return true;
   } catch (error) {
     console.error('DM send error:', error);
@@ -442,7 +472,10 @@ client.on('interactionCreate', async (interaction) => {
           return;
         }
         const user = await client.users.fetch(request.userId);
-        const sent = await safeDM(user, `依頼 - Request #${requestId}\n\n${message}`);
+        const sent = await safeDM(user, {
+          content: `依頼 - Request #${requestId}`,
+          embeds: [createRequesterDmEmbed(request, '管理者からのメッセージ / Message from Admin', message)],
+        });
         await respondEphemeral(interaction, { content: sent ? '依頼者へDMを送りました。\nDM sent to the requester.' : 'DM送信に失敗しました。\nFailed to send DM.', ephemeral: true });
         return;
       }
@@ -704,7 +737,13 @@ client.on('interactionCreate', async (interaction) => {
           request.paidCheckedBy = interaction.user.id;
           request.paidCheckedAt = nowText();
           const user = await client.users.fetch(request.userId);
-          await safeDM(user, 'ありがとう！ お支払いを確認できました。これで受付完了です。依頼開始するとスケッチが公開されますので、それまでお待ちください。\nThank you! Payment confirmed. The sketch will be posted when work begins—please wait.');
+          await safeDM(user, {
+            embeds: [createRequesterDmEmbed(
+              request,
+              'お支払い確認 / Payment Confirmed',
+              'ありがとう！ お支払いを確認できました。これで受付完了です。依頼開始するとスケッチが公開されますので、それまでお待ちください。\n\nThank you! Payment confirmed. The sketch will be posted when work begins—please wait.'
+            )],
+          });
         }
         request.updatedAt = nowText();
         saveRequests(requests);
@@ -734,7 +773,13 @@ client.on('interactionCreate', async (interaction) => {
         request.updatedAt = nowText();
         saveRequests(requests);
         const user = await client.users.fetch(request.userId);
-        await safeDM(user, `依頼 #${requestId} は今回はお受けできませんでした。\nWe are unable to accept Request #${requestId} at this time.`);
+        await safeDM(user, {
+          embeds: [createRequesterDmEmbed(
+            request,
+            '今回はお受けできませんでした / Unable to Accept This Time',
+            `依頼 #${requestId} は今回はお受けできませんでした。\n\nWe are unable to accept Request #${requestId} at this time.`
+          )],
+        });
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
         await respondEphemeral(interaction, { content: '辞退に更新しました。\nMarked as declined.', ephemeral: true });
@@ -773,10 +818,17 @@ client.on('interactionCreate', async (interaction) => {
         const requests = ensureQueueOrders(loadRequests());
         const id = nextRequestId(requests);
         const maxQueue = requests.reduce((max, r) => Math.max(max, getQueueOrder(r)), 0);
+        const requesterDisplayName = interaction.member?.displayName || interaction.user.globalName || interaction.user.username || interaction.user.tag;
+        const requesterNickname = interaction.member?.nickname || requesterDisplayName;
+        const requesterAvatarUrl = interaction.user.displayAvatarURL({ extension: 'png', size: 256 });
+
         const request = {
           id,
           userId: interaction.user.id,
           userTag: interaction.user.tag,
+          requesterDisplayName,
+          requesterNickname,
+          requesterAvatarUrl,
           anonymous: isAnonymous,
           content,
           characterName,
@@ -803,6 +855,17 @@ client.on('interactionCreate', async (interaction) => {
         request.adminMessageId = msg.id;
         request.updatedAt = nowText();
         saveRequests(requests);
+
+        if (!isAnonymous) {
+          const user = await client.users.fetch(request.userId);
+          await safeDM(user, {
+            embeds: [createRequesterDmEmbed(
+              request,
+              'リクエストを受け付けました / Request Received',
+              '通常のリクエストとして受け付けました。管理者が内容を確認して、料金と支払い方法をお送りします。\n\nYour request has been received as a standard request. An administrator will review it and send pricing and payment instructions.'
+            )],
+          });
+        }
 
         await updateQueueBoardMessage(client, interaction.guildId);
         await respondEphemeral(interaction, {
@@ -833,10 +896,13 @@ client.on('interactionCreate', async (interaction) => {
         saveRequests(requests);
 
         const user = await client.users.fetch(request.userId);
-        const sent = await safeDM(
-          user,
-          `依頼 - Request #${requestId}\n料金 / Price: ${request.priceText}\n\n支払い方法・案内 / Payment instructions:\n${request.paymentText}\n\nお支払い後は、管理者が確認できしだい支払い完了のご連絡をお送りします。しばらくお待ちください。\nAfter your payment, we will notify you once the administrator has confirmed it. Please allow some time for processing.`
-        );
+        const sent = await safeDM(user, {
+          embeds: [createRequesterDmEmbed(
+            request,
+            '料金とお支払い案内 / Price & Payment Instructions',
+            `料金 / Price: ${request.priceText}\n\n支払い方法・案内 / Payment instructions:\n${request.paymentText}\n\nお支払い後は、管理者が確認できしだい支払い完了のご連絡をお送りします。しばらくお待ちください。\nAfter your payment, we will notify you once the administrator has confirmed it. Please allow some time for processing.`
+          )],
+        });
 
         await refreshAdminMessage(client, requestId);
         await updateQueueBoardMessage(client, interaction.guildId);
