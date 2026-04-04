@@ -134,9 +134,11 @@ function formatStatus(status) {
 
 function createPublicPanelEmbed() {
   return new EmbedBuilder()
-    .setTitle('匿名依頼受付 / Anonymous Request Form')
+    .setTitle('リクエスト受付 / Request Form')
     .setDescription(
-      '下のボタンから匿名で依頼できます。\nYou can submit your request anonymously using the button below.\n\n' +
+      '下のボタンから、匿名または名前ありで依頼できます。\nYou can submit your request anonymously or with your name using the buttons below.\n\n' +
+      '「匿名でSkeb風リクエスト / Anonymous Request」を押すと匿名で送信されます。\nClick “匿名でSkeb風リクエスト / Anonymous Request” to submit anonymously.\n\n' +
+      '「リクエスト / Request」を押すと名前ありで送信されます。\nClick “リクエスト / Request” to submit with your name.\n\n' +
       '依頼内容と公開OK / NGを入力してください。\nPlease enter the request details and select Public: OK / Not OK.\n\n' +
       '管理者が確認後、料金と支払い方法を案内します。\nAn administrator will review your request and provide pricing and payment instructions.'
     );
@@ -155,6 +157,7 @@ function createAdminEmbed(request) {
       { name: 'キャラ名', value: request.characterName || '未記入', inline: true },
       { name: '公開', value: request.publicOk ? 'OK' : 'NG', inline: true },
       { name: '状態', value: formatStatus(request.status), inline: true },
+      { name: '送信方法', value: request.anonymous ? '匿名 / Anonymous' : 'リクエスト / Request', inline: true },
       { name: '依頼者', value: `${request.userTag}\nID: ${request.userId}`, inline: false }
     )
     .setFooter({ text: `作成: ${request.createdAt} | 更新: ${request.updatedAt}` });
@@ -216,9 +219,13 @@ function createRequestPanelComponents() {
   return [
     new ActionRowBuilder().addComponents(
       new ButtonBuilder()
-        .setCustomId('request_open_button')
+        .setCustomId('request_open_button_anonymous')
         .setLabel('匿名でSkeb風リクエスト / Anonymous Request')
-        .setStyle(ButtonStyle.Primary)
+        .setStyle(ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId('request_open_button_named')
+        .setLabel('リクエスト / Request')
+        .setStyle(ButtonStyle.Secondary)
     ),
   ];
 }
@@ -532,10 +539,11 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    if (interaction.isButton() && interaction.customId === 'request_open_button') {
+    if (interaction.isButton() && ['request_open_button_anonymous', 'request_open_button_named'].includes(interaction.customId)) {
+      const isAnonymous = interaction.customId === 'request_open_button_anonymous';
       const modal = new ModalBuilder()
-        .setCustomId('request_modal_submit')
-        .setTitle('匿名リクエスト / Anonymous Request');
+        .setCustomId(`request_modal_submit_${isAnonymous ? 'anonymous' : 'named'}`)
+        .setTitle(isAnonymous ? '匿名リクエスト / Anonymous Request' : 'リクエスト / Request');
 
       const contentInput = new TextInputBuilder()
         .setCustomId('request_content')
@@ -746,8 +754,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (interaction.isModalSubmit()) {
-      if (interaction.customId === 'request_modal_submit') {
+      if (interaction.customId === 'request_modal_submit_anonymous' || interaction.customId === 'request_modal_submit_named') {
         await interaction.deferReply({ ephemeral: true });
+        const isAnonymous = interaction.customId === 'request_modal_submit_anonymous';
         const content = interaction.fields.getTextInputValue('request_content').trim();
         const publicValue = interaction.fields.getTextInputValue('request_public').trim().toUpperCase();
         const characterName = interaction.fields.getTextInputValue('request_character').trim();
@@ -768,6 +777,7 @@ client.on('interactionCreate', async (interaction) => {
           id,
           userId: interaction.user.id,
           userTag: interaction.user.tag,
+          anonymous: isAnonymous,
           content,
           characterName,
           publicOk: publicValue === 'OK',
@@ -796,7 +806,7 @@ client.on('interactionCreate', async (interaction) => {
 
         await updateQueueBoardMessage(client, interaction.guildId);
         await respondEphemeral(interaction, {
-          content: `依頼を送信しました。受付番号は #${id} です。\n管理者が内容を確認して料金を案内します。\n\nYour request has been submitted. Your request number is #${id}.\nAn administrator will review it and send you the price.`,
+          content: `依頼を送信しました。受付番号は #${id} です。\n送信方法: ${isAnonymous ? '匿名' : 'リクエスト'}\n管理者が内容を確認して料金を案内します。\n\nYour request has been submitted. Your request number is #${id}.\nSubmission type: ${isAnonymous ? 'Anonymous Request' : 'Request'}\nAn administrator will review it and send you the price.`,
           ephemeral: true,
         });
         return;
